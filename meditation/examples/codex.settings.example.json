@@ -1,0 +1,38 @@
+{
+  "enabled": false,
+  "memoryRoot": "ABSOLUTE_MEMORY_DIRECTORY",
+  "policy": {
+    "idleMs": 1800000,
+    "reserveTokens": 16000,
+    "capacityFraction": 0.7,
+    "maxMaterialBytes": 32768,
+    "wakeTimeoutMs": 120000
+  },
+  "codex": {
+    "enabled": true,
+    "home": "ABSOLUTE_CODEX_HOME_DIRECTORY",
+    "executable": "ABSOLUTE_CODEX_EXECUTABLE",
+    "model": "CODEX_MODEL_ID",
+    "effort": "low"
+  },
+  "bindings": {
+    "codex": {
+      "host": "codex",
+      "sessionId": "CODEX_SESSION_ID",
+      "archive": "ABSOLUTE_CODEX_ARCHIVE_FILE",
+      "cwd": "ABSOLUTE_CODEX_WORKSPACE_DIRECTORY",
+      "after": 1
+    }
+  },
+  "importantPrompt": {
+    "enabled": false,
+    "files": ["ABSOLUTE_IMPORTANT_PROMPT_FILE"],
+    "maxBytes": 16384
+  },
+  "networkRecovery": {
+    "codex": false,
+    "codexProbeUrls": {
+      "CODEX_PROVIDER_ID": "HTTPS_PROVIDER_PROBE_URL"
+    }
+  }
+}

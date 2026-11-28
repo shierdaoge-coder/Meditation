@@ -1,0 +1,36 @@
+{
+  "enabled": false,
+  "memoryRoot": "ABSOLUTE_MEMORY_DIRECTORY",
+  "policy": {
+    "idleMs": 1800000,
+    "reserveTokens": 16000,
+    "capacityFraction": 0.7,
+    "maxMaterialBytes": 32768,
+    "wakeTimeoutMs": 120000
+  },
+  "dsh": {
+    "enabled": true,
+    "home": "ABSOLUTE_DSH_HOME_DIRECTORY",
+    "sdkEntry": "ABSOLUTE_DSH_SDK_ENTRY_FILE",
+    "pollMs": 30000
+  },
+  "bindings": {
+    "dsh": {
+      "host": "dsh",
+      "sessionId": "DSH_SESSION_ID",
+      "archive": "ABSOLUTE_DSH_ARCHIVE_FILE",
+      "after": -1
+    }
+  },
+  "importantPrompt": {
+    "enabled": false,
+    "files": ["ABSOLUTE_IMPORTANT_PROMPT_FILE"],
+    "maxBytes": 16384
+  },
+  "networkRecovery": {
+    "dsh": false,
+    "dshProbeUrls": {
+      "DSH_PROVIDER_ID": "HTTPS_PROVIDER_PROBE_URL"
+    }
+  }
+}

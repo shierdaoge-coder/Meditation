@@ -1,0 +1,13 @@
+{
+  "name": "meditation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local incremental memory organization for Codex and DeepSeek Harness",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1",
+    "build:dsh": "node build-dsh.mjs",
+    "build:codex": "node important-prompt-codex-entry.mjs"
+  }
+}
