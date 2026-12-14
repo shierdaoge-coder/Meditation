@@ -37,18 +37,22 @@ function outputBytes(value) {
   return Buffer.byteLength(JSON.stringify(value), 'utf8') + 1;
 }
 
+export function readMaterialDocuments(root, date, skills = ['skill-memory.md'], memory) {
+  return Promise.all([
+    readDocument(root, `anchor-backups/anchor-${date}.md`, 'anchor', true),
+    memory ?? readDocument(root, 'importantMemory.md', 'memory'),
+    readDocument(root, 'trait.md', 'trait'),
+    readDocument(root, 'memoryCheck-list.md', 'reference'),
+    ...skills.map((file) => readDocument(root, file, 'skill')),
+  ]);
+}
+
 export async function prepareMaterials(request, relativeTo = process.cwd()) {
   const { source, memoryRoot, date, skills, maxBytes } = validateRequest(request);
   const documentsRoot = resolve(relativeTo, memoryRoot);
   const [{ turns, completeThrough, incompleteTail }, documents] = await Promise.all([
     readDialogue({ ...source, archive: resolve(relativeTo, source.archive) }),
-    Promise.all([
-      readDocument(documentsRoot, `anchor-backups/anchor-${date}.md`, 'anchor', true),
-      readDocument(documentsRoot, 'importantMemory.md', 'memory'),
-      readDocument(documentsRoot, 'trait.md', 'trait'),
-      readDocument(documentsRoot, 'memoryCheck-list.md', 'reference'),
-      ...skills.map((file) => readDocument(documentsRoot, file, 'skill')),
-    ]),
+    readMaterialDocuments(documentsRoot, date, skills),
   ]);
 
   const base = {

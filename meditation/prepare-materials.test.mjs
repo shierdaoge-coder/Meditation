@@ -161,9 +161,54 @@ test('material byte limit preserves complete turns and a precise continuation cu
   await assert.rejects(prepareMaterials({ ...request, maxBytes: maxBytes - 1 }), /First unarchived turn needs/);
 });
 
+test('Codex preserves interrupted user text until the next actual turn ending', async (t) => {
+  const { request } = await fixture(t, 'codex', [
+    codex('task_started', { turn_id: 'prior' }),
+    codex('user_message', { message: '已完成回合' }),
+    codex('task_complete', { turn_id: 'prior' }),
+    codex('task_started', { turn_id: 'interrupted' }),
+    codex('user_message', { message: '中断前的用户正文' }),
+    codex('item_completed', { turn_id: 'interrupted', item: { type: 'UserMessage', content: blocks('中断前的用户正文') } }),
+    codex('agent_message', { message: '中断前的未完成回复' }),
+    codex('task_started', { turn_id: 'startup' }),
+    { type: 'response_item', payload: { type: 'message', role: 'developer', content: blocks('internal') } },
+    codex('task_started', { turn_id: 'resumed' }),
+    codex('user_message', { message: '恢复后的用户正文' }),
+    codex('agent_message', { message: '恢复后的回复' }),
+  ]);
+  const stillOpen = await prepareMaterials(request);
+  assert.equal(stillOpen.range.through, 4);
+  assert.equal(stillOpen.range.incompleteTail, true);
+  assert.deepEqual(stillOpen.messages.map(({ at }) => at), [3]);
+
+  await writeFile(request.source.archive, await readFile(request.source.archive, 'utf8') + jsonl([
+    codex('task_complete', { turn_id: 'resumed' }),
+    codex('task_started', { turn_id: 'active' }),
+    codex('user_message', { message: '正在写入的回合' }),
+  ]));
+  const full = await prepareMaterials(request);
+  assert.deepEqual(full.range, { after: -1, through: 14, completeThrough: 14, hasMore: false, incompleteTail: true });
+  assert.deepEqual(full.messages.map(({ at, turn, role, interrupted }) => [at, turn, role, interrupted]), [
+    [3, 'prior', 'user', undefined],
+    [7, 'interrupted', 'user', true],
+    [12, 'resumed', 'user', undefined],
+    [13, 'resumed', 'assistant', undefined],
+  ]);
+
+  const firstPage = {
+    ...full, range: { ...full.range, through: 4, hasMore: true }, messages: full.messages.slice(0, 1),
+  };
+  const maxBytes = Buffer.byteLength(JSON.stringify(firstPage)) + 1;
+  assert.deepEqual(await prepareMaterials({ ...request, maxBytes }), firstPage);
+  const rest = await prepareMaterials({ ...request, source: {
+    ...request.source, after: firstPage.range.through, checkpoint: { line: 4, turn: 'prior' },
+  } });
+  assert.deepEqual(rest.messages, full.messages.slice(1));
+});
+
 test('Codex can start after an identified completed turn in a long-lived archive', async (t) => {
   const { request } = await fixture(t, 'codex', [
-    codex('task_started', { turn_id: 'interrupted' }),
+    codex('task_started', { turn_id: 'checkpoint' }),
     codex('task_started', { turn_id: 'checkpoint' }),
     codex('task_complete', { turn_id: 'checkpoint' }),
     codex('task_started', { turn_id: 'next' }),

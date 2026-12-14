@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,19 +48,19 @@ function readMaterial(materials) {
 }
 
 function readChanges(plan, documents) {
-  if (!Array.isArray(plan?.changes) || Object.keys(plan).length !== 1) throw new Error('Expected a JSON object with a changes array');
+  if (!Array.isArray(plan?.changes) || Object.keys(plan).length !== 1) throw new InvalidMemoryEdit('Expected a JSON object with a changes array');
   const writable = new Map(documents.filter(({ kind }) => kind !== 'reference').map(({ path, kind }) => [path, kind]));
   return plan.changes.map((change) => {
     const { path, op, old, text, reason } = change ?? {};
     const kind = writable.get(path);
-    if (!kind) throw new Error(`Change targets a file outside the writable material documents: ${path}`);
-    if (kind === 'anchor' && op !== 'append') throw new Error('Daily anchors accept append operations');
+    if (!kind) throw new InvalidMemoryEdit(`Change targets a file outside the writable material documents: ${path}`);
+    if (kind === 'anchor' && op !== 'append') throw new InvalidMemoryEdit('Daily anchors accept append operations');
     if (op === 'append' && Object.keys(change).length === 3 && typeof text === 'string' && text.trim()) return { path, op, text };
     if (typeof old === 'string' && old.trim() && Object.keys(change).length === 4) {
       if (op === 'replace' && typeof text === 'string' && text.trim()) return { path, op, old, text };
       if (op === 'remove' && typeof reason === 'string' && reason.trim()) return { path, op, old, reason };
     }
-    throw new Error(`Invalid change for ${path}`);
+    throw new InvalidMemoryEdit(`Invalid change for ${path}`);
   });
 }
 
@@ -109,6 +109,29 @@ function append(text, addition) {
   return `${text}${text && !text.endsWith('\n') ? newline : ''}${block}${block.endsWith('\n') ? '' : newline}`;
 }
 
+function startsWithAnchorDate(text, date) {
+  const heading = /^#[ \t]+[^\r\n]+/u.exec(text.trimStart())?.[0];
+  return heading?.match(/\d{4}-\d\d-\d\d/u)?.[0] === date;
+}
+
+function canAppendToNewerAnchor(current, originalHash, date) {
+  if (!startsWithAnchorDate(current.text, date)) return false;
+  if (originalHash === null || originalHash === sha256('')) return true;
+
+  // A saved delivery may only contain the original hash. The existing
+  // append routine preserves it as a prefix ending at a line boundary.
+  const digest = createHash('sha256');
+  let offset = 0;
+  for (const newline of current.text.matchAll(/\r?\n/g)) {
+    digest.update(current.text.slice(offset, newline.index));
+    if (digest.copy().digest('hex') === originalHash) return true;
+    digest.update(newline[0]);
+    if (digest.copy().digest('hex') === originalHash) return true;
+    offset = newline.index + newline[0].length;
+  }
+  return false;
+}
+
 function originalOffset(text, normalizedOffset) {
   let removed = 0;
   for (const newline of text.matchAll(/\r\n/g)) {
@@ -118,6 +141,8 @@ function originalOffset(text, normalizedOffset) {
   return normalizedOffset + removed;
 }
 
+export class InvalidMemoryEdit extends Error {}
+
 function edit(text, change) {
   const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
   const body = bom ? text.slice(1) : text;
@@ -126,8 +151,8 @@ function edit(text, change) {
   const normalized = withNewlines(body, '\n');
   const old = withNewlines(change.old, '\n');
   const at = normalized.indexOf(old);
-  if (at < 0) throw new Error(`Old text not found in ${change.path}`);
-  if (normalized.indexOf(old, at + 1) !== -1) throw new Error(`Ambiguous old text in ${change.path}`);
+  if (at < 0) throw new InvalidMemoryEdit(`Old text not found in ${change.path}`);
+  if (normalized.indexOf(old, at + 1) !== -1) throw new InvalidMemoryEdit(`Ambiguous old text in ${change.path}`);
   const start = originalOffset(body, at);
   const end = originalOffset(body, at + old.length);
   const replacement = change.op === 'remove' ? '' : withNewlines(change.text, newlineFor(body));
@@ -155,15 +180,20 @@ function coveredRemoval(file, change, preceding) {
 
 async function planBatch(root, batchId, scope, documents, changes) {
   const files = new Map();
-  for (const { path, hash } of documents) {
+  for (const { path, kind, hash } of documents) {
     const current = await snapshot(root, path);
-    if (current.hash !== hash) throw new Error(`Material version conflict in ${path}`);
-    files.set(path, { path, before: hash, original: current.text, draft: current.text });
+    const newerAnchor = current.hash !== hash;
+    if (newerAnchor && (kind !== 'anchor' || !canAppendToNewerAnchor(current, hash, scope.date))) {
+      throw new Error(`Material version conflict in ${path}`);
+    }
+    files.set(path, { path, before: current.hash, original: current.text, draft: current.text, newerAnchor });
   }
   for (const [index, change] of changes.entries()) {
     const file = files.get(change.path);
     if (change.op === 'remove' && coveredRemoval(file, change, changes.slice(0, index))) continue;
-    file.draft = edit(file.draft, change);
+    const addition = file.newerAnchor && startsWithAnchorDate(change.text, scope.date)
+      ? { ...change, text: '\n\n#' + change.text.trimStart() } : change;
+    file.draft = edit(file.draft, addition);
   }
   const removals = changes.filter(({ op }) => op === 'remove');
   if (removals.length) {
@@ -283,6 +313,12 @@ async function withWriter(root, operation) {
         CREATE TABLE IF NOT EXISTS cursors(host TEXT, session_id TEXT, position INTEGER, PRIMARY KEY(host, session_id));
         CREATE TABLE IF NOT EXISTS receipts(batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pending(slot INTEGER PRIMARY KEY CHECK(slot = 1), payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_reviews(
+          host TEXT NOT NULL, session_id TEXT NOT NULL,
+          after_position INTEGER NOT NULL, through_position INTEGER NOT NULL,
+          snapshot TEXT, delivery TEXT,
+          PRIMARY KEY(host, session_id)
+        );
         CREATE TABLE IF NOT EXISTS wake_attempts(
           id TEXT PRIMARY KEY, host TEXT NOT NULL, session_id TEXT NOT NULL,
           after_position INTEGER NOT NULL, last_visible INTEGER NOT NULL,
@@ -299,6 +335,9 @@ async function withWriter(root, operation) {
       if (!wakeColumns.includes('run_day')) {
         db.exec('ALTER TABLE wake_attempts ADD COLUMN run_day TEXT');
       }
+      const reviewColumns = db.prepare('PRAGMA table_info(pending_reviews)').all().map(({ name }) => name);
+      if (!reviewColumns.includes('snapshot')) db.exec('ALTER TABLE pending_reviews ADD COLUMN snapshot TEXT');
+      if (!reviewColumns.includes('delivery')) db.exec('ALTER TABLE pending_reviews ADD COLUMN delivery TEXT');
       return await operation(stateDir, db);
     } finally {
       db.close();
@@ -351,13 +390,20 @@ async function finishWakeResult(root, stateDir, db, row) {
   let receipt;
   try { receipt = await applyPlan(root, stateDir, db, prepared); }
   catch (error) {
+    if (outcome.review && error instanceof InvalidMemoryEdit) {
+      // These edits fail before the writer stages any file replacements.
+      db.prepare('DELETE FROM wake_attempts WHERE id = ?').run(row.id);
+      return { state: 'invalid-plan', message: error.message };
+    }
     return { state: 'write-pending', wakeId: row.id, message: error.message, ...outcome };
   }
-  db.prepare("UPDATE wake_attempts SET status = 'completed', result = NULL WHERE id = ?").run(row.id);
+  const completed = outcome.review
+    ? JSON.stringify({ review: outcome.review, receiptBatchId: receipt.batchId }) : null;
+  db.prepare("UPDATE wake_attempts SET status = 'completed', result = ? WHERE id = ?").run(completed, row.id);
   return { state: 'completed', wakeId: row.id, ...outcome, receipt };
 }
 
-export async function recoverMemoryWrites(memoryRoot, source) {
+export async function recoverMemoryWrites(memoryRoot, source, { passiveReview = false } = {}) {
   if (source && !validSource(source.host, source.sessionId)) throw new Error('Invalid archive source');
   const root = await fs.realpath(memoryRoot);
   const stateDir = join(root, '.meditation');
@@ -366,8 +412,11 @@ export async function recoverMemoryWrites(memoryRoot, source) {
   return withWriter(root, async (stateDir, db) => {
     const receipt = await finishPending(root, stateDir, db);
     if (source) {
-      const row = db.prepare(`SELECT id, status, result FROM wake_attempts WHERE host = ? AND session_id = ?
-        AND status IN ('result-ready', 'invalid-plan', 'uncertain') ORDER BY expires_at DESC LIMIT 1`).get(source.host, source.sessionId);
+      const row = (passiveReview
+        ? db.prepare("SELECT id, status, result FROM wake_attempts WHERE host = ? AND session_id = ? AND status = 'result-ready' " +
+          "AND json_type(result, '$.review') = 'object' ORDER BY expires_at LIMIT 1")
+        : db.prepare(`SELECT id, status, result FROM wake_attempts WHERE host = ? AND session_id = ?
+          AND status IN ('result-ready', 'invalid-plan', 'uncertain') ORDER BY expires_at DESC LIMIT 1`)).get(source.host, source.sessionId);
       if (row?.status === 'result-ready') return finishWakeResult(root, stateDir, db, row);
       if (row) return { state: row.status, wakeId: row.id };
     }
@@ -392,6 +441,139 @@ export async function readDailyAttempt({ memoryRoot, host, sessionId, date }) {
       return dailyAttempt(db, host, sessionId, date);
     }
   } finally { db.close(); }
+}
+
+export async function registerPendingReview({ memoryRoot, host, sessionId, date, after, through, snapshot }) {
+  validateScope({ date, host, sessionId, after, through });
+  if (through === after) throw new Error('Pending review needs a new archive range');
+  const root = await fs.realpath(memoryRoot);
+  return withWriter(root, (_stateDir, db) => {
+    const cursor = positionFor(db, host, sessionId);
+    if (cursor !== null && cursor !== after) return { state: 'cursor-changed', cursor };
+    const prior = dailyAttempt(db, host, sessionId, date);
+    if (prior) return { state: 'daily-limit', attemptStatus: prior.status };
+
+    const result = db.prepare(
+      'INSERT INTO pending_reviews(host, session_id, after_position, through_position, snapshot) VALUES (?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(host, session_id) DO UPDATE SET ' +
+      'after_position = excluded.after_position, through_position = excluded.through_position, ' +
+      'snapshot = excluded.snapshot, delivery = CASE WHEN pending_reviews.after_position = excluded.after_position ' +
+      'THEN pending_reviews.delivery ELSE NULL END ' +
+      'WHERE pending_reviews.after_position <> excluded.after_position ' +
+      'OR pending_reviews.through_position < excluded.through_position ' +
+      'OR (pending_reviews.through_position = excluded.through_position AND pending_reviews.snapshot IS NOT excluded.snapshot)'
+    ).run(host, sessionId, after, through, snapshot === undefined ? null : JSON.stringify(snapshot));
+    const pending = db.prepare('SELECT after_position, through_position FROM pending_reviews WHERE host = ? AND session_id = ?')
+      .get(host, sessionId);
+    return { state: 'review-pending', after: pending.after_position, through: pending.through_position, changed: result.changes !== 0 };
+  });
+}
+
+function pendingReviewRow(db, host, sessionId) {
+  return db.prepare('SELECT * FROM pending_reviews WHERE host = ? AND session_id = ?').get(host, sessionId);
+}
+
+const reviewAttemptId = (host, sessionId, batchId) => sha256(JSON.stringify(['passive-review', host, sessionId, batchId]));
+
+export async function readPendingReview({ memoryRoot, host, sessionId }) {
+  if (!validSource(host, sessionId)) throw new Error('Invalid pending review source');
+  const stateDir = join(await fs.realpath(memoryRoot), '.meditation');
+  await requireDirectory(stateDir);
+  const file = join(stateDir, 'ledger.sqlite');
+  if (!await requireRegularFile(file)) return;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'pending_reviews' AND type = 'table'").get()) return;
+    const row = pendingReviewRow(db, host, sessionId);
+    if (!row) return;
+    const cursor = positionFor(db, host, sessionId);
+    if (cursor !== null && cursor !== row.after_position) return;
+    return {
+      after: row.after_position, through: row.through_position,
+      snapshot: row.snapshot ? JSON.parse(row.snapshot) : undefined,
+      delivery: row.delivery ? JSON.parse(row.delivery) : undefined,
+    };
+  } finally { db.close(); }
+}
+
+export async function claimReviewDelivery({ memoryRoot, host, sessionId, pending, delivery }) {
+  if (!validSource(host, sessionId)) throw new Error('Invalid pending review source');
+  const root = await fs.realpath(memoryRoot);
+  return withWriter(root, (_stateDir, db) => {
+    const row = pendingReviewRow(db, host, sessionId);
+    const cursor = positionFor(db, host, sessionId);
+    if (!row || row.delivery || row.after_position !== pending.after || row.through_position !== pending.through ||
+        (cursor !== null && cursor !== pending.after) || row.snapshot !== JSON.stringify(pending.snapshot)) return false;
+    db.prepare('UPDATE pending_reviews SET delivery = ? WHERE host = ? AND session_id = ?')
+      .run(JSON.stringify(delivery), host, sessionId);
+    return true;
+  });
+}
+
+export async function resolveReviewDelivery({ memoryRoot, host, sessionId, id, delivered }) {
+  if (!validSource(host, sessionId)) throw new Error('Invalid pending review source');
+  const root = await fs.realpath(memoryRoot);
+  return withWriter(root, (_stateDir, db) => {
+    const row = pendingReviewRow(db, host, sessionId);
+    const delivery = row?.delivery && JSON.parse(row.delivery);
+    if (!delivery || delivery.id !== id) return false;
+    if (!delivered && db.prepare('SELECT 1 FROM wake_attempts WHERE id = ?').get(reviewAttemptId(host, sessionId, id))) return false;
+    db.prepare('UPDATE pending_reviews SET delivery = ? WHERE host = ? AND session_id = ?')
+      .run(delivered ? JSON.stringify({ ...delivery, verified: true }) : null, host, sessionId);
+    return true;
+  });
+}
+
+export async function submitReviewPlan({ memoryRoot, host, sessionId, batchId, plan, confirmedDelivery }) {
+  if (!validSource(host, sessionId) || host !== 'codex' ||
+      typeof batchId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(batchId)) {
+    throw new Error('Invalid review batch or session');
+  }
+  const root = await fs.realpath(memoryRoot);
+  const stateDir = join(root, '.meditation');
+  await requireDirectory(stateDir);
+  if (!await requireRegularFile(join(stateDir, 'ledger.sqlite'))) return { state: 'review-not-delivered' };
+  const id = reviewAttemptId(host, sessionId, batchId);
+  const text = JSON.stringify(plan);
+  const planHash = sha256(text);
+  return withWriter(root, async (stateDir, db) => {
+    let row = db.prepare('SELECT id, status, result FROM wake_attempts WHERE id = ?').get(id);
+    if (row) {
+      const saved = JSON.parse(row.result);
+      if (saved?.review?.planHash !== planHash) return { state: 'review-plan-conflict' };
+      if (row.status === 'completed') {
+        const receipt = db.prepare('SELECT payload FROM receipts WHERE batch_id = ?').get(saved.receiptBatchId);
+        if (!receipt) throw new Error('Completed review receipt is missing');
+        return { state: 'completed', receipt: { ...JSON.parse(receipt.payload), replayed: true } };
+      }
+      if (row.status !== 'result-ready') return { state: row.status };
+    } else {
+      const pending = pendingReviewRow(db, host, sessionId);
+      const delivery = pending?.delivery && JSON.parse(pending.delivery);
+      if (!confirmedDelivery || delivery?.id !== batchId || delivery.contextSha256 !== confirmedDelivery.contextSha256 ||
+          delivery.turn !== confirmedDelivery.turn) return { state: 'review-not-delivered' };
+      const { date, through, documents, lastVisible } = delivery;
+      const after = pending.after_position;
+      if (!Number.isSafeInteger(lastVisible) || lastVisible <= after || lastVisible > through || through > pending.through_position) {
+        throw new Error('Invalid delivered review range');
+      }
+      const materials = {
+        version: 1, date, source: { host, sessionId, cursorUnit: 'line' },
+        range: { after, through, completeThrough: through }, documents,
+      };
+      const prepared = preparePlan(materials, plan);
+      checkCursor(db, prepared.scope);
+      const prior = dailyAttempt(db, host, sessionId, date);
+      if (prior) return { state: 'daily-limit', attemptStatus: prior.status };
+      const result = JSON.stringify({ materials, text, turn: delivery.turn, review: { batchId, planHash } });
+      db.prepare(`INSERT INTO wake_attempts(id, host, session_id, after_position, last_visible, expires_at, status, result, run_day)
+        VALUES (?, ?, ?, ?, ?, ?, 'result-ready', ?, ?)`).run(id, host, sessionId, after, lastVisible, Date.now(), result, date);
+      row = { id, status: 'result-ready', result };
+    }
+    try { await finishPending(root, stateDir, db); }
+    catch (error) { return { state: 'write-pending', wakeId: id, message: error.message }; }
+    return finishWakeResult(root, stateDir, db, row);
+  });
 }
 
 export async function reserveWake({ memoryRoot, materials, now, expiresAt, once = false, oncePerDate = false }) {

@@ -12,6 +12,7 @@
     "enabled": true,
     "home": "ABSOLUTE_CODEX_HOME_DIRECTORY",
     "executable": "ABSOLUTE_CODEX_EXECUTABLE",
+    "reviewMode": "worker",
     "model": "CODEX_MODEL_ID",
     "effort": "low"
   },

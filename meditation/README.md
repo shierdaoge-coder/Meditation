@@ -6,7 +6,7 @@ meditation 为选定的 Codex 或 DeepSeek Harness（DSH）会话自动整理本
 
 | 功能 | Codex | DSH |
 | --- | --- | --- |
-| 整理 | 用户级定时任务运行 Node，隔离工作会话生成清单 | 插件在已打开的绑定会话内检查，沿用该会话的模型 |
+| 整理 | 可由隔离工作会话生成清单，也可在主会话下一次自然对话中复核 | 插件在已打开的绑定会话内检查，沿用该会话的模型 |
 | 重读 | 后台登记，下一次自然输入由已信任的 Hook 读入 | 插件登记，下一次自然输入读入 |
 | 断网续做 | 需要桌面和后台连接同一个本机 App Server | 由绑定会话的原生队列接续 |
 
@@ -25,7 +25,8 @@ node inspect-binding.mjs dsh "ABSOLUTE_DSH_ARCHIVE_FILE"
 
 安装前，复制相应的 [Codex 样例](examples/codex.settings.example.json) 或 [DSH 样例](examples/dsh.settings.example.json) 为私有设置文件。命令从含本 README 的源码根目录执行。所有 `ABSOLUTE_...` 都要换成目标机器上的绝对路径。后缀 `_FILE` 指文件，`_DIRECTORY` 指目录，`_EXECUTABLE` 指程序。Windows 的 JSON 路径用正斜线 `/` 或双反斜线 `\\`，保留引号。
 
-- `ABSOLUTE_MEMORY_DIRECTORY` 是第 1 步准备的记忆目录。
+- `ABSOLUTE_MEMORY_DIRECTORY` 是第 1 步准备的记忆目录。重要记忆可按主题记录简短结论和查找入口。锚点提供次级摘要，删除日志记录移除理由及去向。可自行建立 `glossary/` 存放独立词条，按需查阅。
+- Codex 的 `codex.reviewMode` 默认为 `worker`。选择 `next-turn` 时，在已绑定会话的自然回合载入最新版重要记忆和检查单。[安装与选择模式](CODEX-SETUP.md)
 - `ABSOLUTE_SETTINGS_FILE` 是实际使用的私有 JSON 文件。状态、整理前备份和数据库写在它的同级目录。两端可使用各自的设置文件与状态目录，并指向同一个记忆目录。
 - `ABSOLUTE_IMPORTANT_PROMPT_FILE` 是使用者选择的本地 UTF-8 文件。需要该功能时，在 `importantPrompt.files` 填入真实路径，再打开 `importantPrompt.enabled`。程序只读该文件。读取的全文进入所绑定会话的模型上下文。
 - `policy.maxMaterialBytes` 限制一批对话及记忆材料的总字节数。材料加上任务说明会送往所选宿主的模型服务。可在设置中加 `timeZone` 指定记忆日期，例如 `UTC`。省略时采用运行机器时区。

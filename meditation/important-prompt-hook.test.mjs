@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { ImportantPromptStore } from './important-prompt.mjs';
 import { buildCodexImportantPromptEntry } from './important-prompt-codex-entry.mjs';
+import { buildDsh } from './build-dsh.mjs';
 
 const script = fileURLToPath(new URL('./important-prompt-codex.mjs', import.meta.url));
 const daily = fileURLToPath(new URL('./codex-daily.mjs', import.meta.url));
@@ -107,9 +108,16 @@ test('Codex independent entry pins absolute executable/script/settings and never
   await assert.rejects(buildCodexImportantPromptEntry({ directory: entry.directory, nodePath: process.execPath, settingsFile }), { code: 'EEXIST' });
 });
 
-test('published DSH file list includes every new runtime module', async () => {
-  const manifest = JSON.parse(await fs.readFile(new URL('./package.json', import.meta.url), 'utf8'));
-  for (const name of ['important-prompt.mjs', 'important-prompt-dsh.mjs', 'important-prompt-codex.mjs', 'important-prompt-codex-entry.mjs']) {
+test('the generated DSH package contains its runtime modules', async t => {
+  const root = await fixture(t);
+  const settingsFile = join(root, 'dsh-settings.json');
+  const directory = join(root, 'package');
+  await fs.writeFile(settingsFile, JSON.stringify({ bindings: { dsh: { sessionId: 'test-session' } } }));
+  await buildDsh({ directory, settingsFile });
+  const manifest = JSON.parse(await fs.readFile(join(directory, 'package.json'), 'utf8'));
+  for (const name of ['important-prompt.mjs', 'important-prompt-dsh.mjs', 'read-dialogue.mjs',
+    'prepare-materials.mjs', 'apply-changes.mjs', 'maintenance-origin.mjs']) {
     assert.ok(manifest.files.includes(name), 'Missing published runtime module: ' + name);
+    assert.ok((await fs.stat(join(directory, name))).isFile());
   }
 });

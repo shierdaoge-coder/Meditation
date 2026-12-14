@@ -1,6 +1,11 @@
 # Codex 安装
 
-从 [README](README.md) 准备私有配置和 `bindings.codex`。`ABSOLUTE_CODEX_HOME_DIRECTORY` 是该 Codex 客户端登录并保留会话的目录，默认是用户目录下的 `.codex`。`ABSOLUTE_CODEX_EXECUTABLE` 填实际 Codex CLI 程序的路径，`CODEX_MODEL_ID` 填该账户有权使用的整理模型 ID。绑定的 `cwd` 使用会话的工作目录，即 `ABSOLUTE_CODEX_WORKSPACE_DIRECTORY`。
+从 [README](README.md) 准备私有配置和 `bindings.codex`。`ABSOLUTE_CODEX_HOME_DIRECTORY` 是该 Codex 客户端登录并保留会话的目录，默认是用户目录下的 `.codex`。使用隔离整理工作会话或断网续做时，`ABSOLUTE_CODEX_EXECUTABLE` 填实际 Codex CLI 路径。隔离整理使用的 `CODEX_MODEL_ID` 填该账户有权使用的模型 ID。绑定的 `cwd` 使用会话的工作目录，即 `ABSOLUTE_CODEX_WORKSPACE_DIRECTORY`。
+
+## 选择整理模式
+
+- `codex.reviewMode` 为 `worker` 时，定时任务按条件启动隔离整理回合，模型和档位取自配置。旧配置沿用此模式。
+- `codex.reviewMode` 为 `next-turn` 时，定时任务登记已完成的会话增量。已审阅的 Hook 在该会话下一次自然输入时载入最新版重要记忆与检查单。复核由当前回合的模型完成，提交经验证后写入并推进游标。要启用此模式，配置顶层与 `codex.enabled` 均设为 `true`，按下方步骤安装和审阅两个 Hook。仅做前台复核时，整理工作会话的模型、档位与可执行文件可省略。
 
 ## 后台检查
 
@@ -10,13 +15,13 @@
 node codex-daily.mjs --check "ABSOLUTE_SETTINGS_FILE"
 ```
 
-启用整理时，可单独执行下方命令检查 CLI、账户和隔离配置。它不发送模型提示。
+选择 `worker` 时，可单独执行下方命令检查 CLI、账户和隔离配置。检查期间不发送模型提示。
 
 ```text
 node codex-daily.mjs --check-worker "ABSOLUTE_SETTINGS_FILE"
 ```
 
-后台每次执行 `node codex-daily.mjs --tick "ABSOLUTE_SETTINGS_FILE"` 检查一次。可用每五分钟运行一次的当前用户定时任务。已启用的功能满足触发条件时，这条命令可能启动模型请求。
+后台每次执行 `node codex-daily.mjs --tick "ABSOLUTE_SETTINGS_FILE"` 检查一次。可用每五分钟运行一次的当前用户定时任务。触发后按所选整理模式启动工作会话或登记待复核批次。
 
 在 Windows 的任务计划程序中，将操作的程序设为 `ABSOLUTE_PYTHONW_EXECUTABLE`，即 Python 3 的 `pythonw.exe`。添加以下参数，避免周期检查产生可见控制台。将 `ABSOLUTE_MEDITATION_SOURCE_DIRECTORY` 换成含 README 的源码根目录，`ABSOLUTE_NODE_EXECUTABLE` 换成该机器的 Node 24 程序。配置为当前用户登录时运行，任务已运行时保留现有实例。
 
@@ -24,7 +29,7 @@ node codex-daily.mjs --check-worker "ABSOLUTE_SETTINGS_FILE"
 -B "ABSOLUTE_MEDITATION_SOURCE_DIRECTORY/codex-daily-hidden.py" "ABSOLUTE_NODE_EXECUTABLE" "ABSOLUTE_SETTINGS_FILE"
 ```
 
-## 可选的提示词重读
+## 前台复核与提示词重读
 
 将输出目录选在私有位置。它是尚未创建的市场根目录，`ABSOLUTE_CODEX_MARKETPLACE_DIRECTORY` 在生成与安装两处复用。构建器记录 Node、源码及设置文件的实际路径。
 
@@ -34,7 +39,7 @@ codex plugin marketplace add "ABSOLUTE_CODEX_MARKETPLACE_DIRECTORY"
 codex plugin add meditation-important-prompt@meditation-local
 ```
 
-如果 `codex` 未加入 PATH，在 PowerShell 使用 `& 'ABSOLUTE_CODEX_EXECUTABLE'` 调用，后面逐个追加命令参数。随后在客户端按常规流程审阅此插件的 `UserPromptSubmit` 与 `Stop`。检查一次自然对话的注入回执即可。移动源码、Node 或配置文件后，重新生成入口并正常审阅变更。
+如果 `codex` 未加入 PATH，在 PowerShell 使用 `& 'ABSOLUTE_CODEX_EXECUTABLE'` 调用，后面逐个追加命令参数。随后在客户端按常规流程审阅此插件的 `UserPromptSubmit` 与 `Stop`。前台复核可先运行一次 `--tick`。出现 `review-pending` 后，在绑定会话正常发言一次，核对检查单是否载入以及整理回执或游标是否推进。需要单独重读重要提示词时，再启用 `importantPrompt.enabled`。移动源码、Node 或配置文件后，重新生成入口并正常审阅变更。
 
 ## 可选的断网续做
 

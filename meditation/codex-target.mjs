@@ -46,7 +46,7 @@ function windowUsage(window, last) {
   return { window, used };
 }
 
-function archiveUsage(info) {
+export function archiveUsage(info) {
   const last = info?.last_token_usage;
   return windowUsage(info?.model_context_window, {
     inputTokens: last?.input_tokens, outputTokens: last?.output_tokens, totalTokens: last?.total_tokens,
@@ -60,6 +60,7 @@ export async function readCodexSnapshot({ sessionId, archive }) {
   let usage;
   let idleSince;
   let inTurn = false;
+  let compactedAt = -1;
   for await (const { text, line } of readArchiveLines(archive)) {
     if (!text.trim()) continue;
     const { type, payload, timestamp } = JSON.parse(text);
@@ -73,6 +74,7 @@ export async function readCodexSnapshot({ sessionId, archive }) {
       model = payload.model;
       effort = payload.effort;
     } else if (type === 'compacted') {
+      compactedAt = line;
       usage = undefined;
     } else if (type === 'event_msg') {
       if (payload.type === 'task_started') inTurn = true;
@@ -84,7 +86,7 @@ export async function readCodexSnapshot({ sessionId, archive }) {
     }
   }
   if (!identified) throw new Error('Codex archive identity mismatch');
-  return { model, effort, usage: inTurn ? undefined : usage, idleSince, inTurn };
+  return { model, effort, usage: inTurn ? undefined : usage, idleSince, inTurn, compactedAt };
 }
 
 async function canonical(path) {

@@ -6,9 +6,12 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { applyChanges, beginWakeDispatch, readArchiveCursor, reserveWake } from './apply-changes.mjs';
+import {
+  applyChanges, beginWakeDispatch, claimReviewDelivery, readArchiveCursor, readPendingReview, recoverMemoryWrites,
+  registerPendingReview, reserveWake, submitReviewPlan,
+} from './apply-changes.mjs';
 import { runAutomaticMeditation } from './automatic-meditation.mjs';
-import { prepareMaterials } from './prepare-materials.mjs';
+import { prepareMaterials, readMaterialDocuments } from './prepare-materials.mjs';
 
 const date = '2026-11-17';
 const anchor = `anchor-backups/anchor-${date}.md`;
@@ -57,6 +60,10 @@ function ledger(root) {
   } finally { db.close(); }
 }
 
+function asCodex(materials, sessionId) {
+  return { ...materials, source: { host: 'codex', sessionId, cursorUnit: 'line' } };
+}
+
 test('applies fixed edits with exact writing order, preserves BOM and CRLF, and replays once', async (t) => {
   const input = await fixture(t);
   const { memoryRoot } = input;
@@ -95,6 +102,101 @@ test('version conflicts and ambiguous old fragments are rejected before writing 
   ] } }), /Ambiguous old text/);
   assert.equal(await fs.readFile(join(memoryRoot, 'importantMemory.md'), 'utf8'), oldMemory);
   await assert.rejects(fs.stat(join(memoryRoot, anchor)), { code: 'ENOENT' });
+});
+
+test('two Codex windows with the same missing anchor can both write, and retries append once', async t => {
+  const { memoryRoot, materials } = await fixture(t);
+  const firstWindow = {
+    memoryRoot, materials: asCodex(materials, 'firstWindow'),
+    plan: { changes: [{ path: anchor, op: 'append', text: '# 2026-11-17（窗口甲）\n\n- 窗口甲 的记录。\n' }] },
+  };
+  const secondWindow = {
+    memoryRoot, materials: asCodex(materials, 'secondWindow'),
+    plan: { changes: [
+      { path: anchor, op: 'append', text: '# 2026-11-17（窗口乙）\n\n- 窗口乙 的记录。\n' },
+      { path: 'importantMemory.md', op: 'replace', old: '卡片用长句', text: '卡片用短句' },
+    ] },
+  };
+  await applyChanges(firstWindow);
+  const existing = await fs.readFile(join(memoryRoot, anchor), 'utf8');
+  const receipt = await applyChanges(secondWindow);
+  const merged = await fs.readFile(join(memoryRoot, anchor), 'utf8');
+  assert.ok(merged.startsWith(existing));
+  assert.match(merged, /^## 2026-11-17（窗口乙）$/m);
+  assert.equal(merged.match(/^# /gm)?.length, 1);
+  assert.match(await fs.readFile(join(memoryRoot, 'importantMemory.md'), 'utf8'), /卡片用短句/);
+  assert.equal(await readArchiveCursor({ memoryRoot, ...firstWindow.materials.source }), 2);
+  assert.equal(await readArchiveCursor({ memoryRoot, ...secondWindow.materials.source }), 2);
+  assert.deepEqual(await applyChanges(secondWindow), { ...receipt, replayed: true });
+  assert.equal(await fs.readFile(join(memoryRoot, anchor), 'utf8'), merged);
+  assert.equal(ledger(memoryRoot).receipts, 2);
+});
+
+test('a newer anchor must preserve the original UTF-8 bytes up to its previous last line', async t => {
+  const { memoryRoot, materials } = await fixture(t);
+  const path = join(memoryRoot, anchor);
+  await fs.mkdir(dirname(path));
+  const start = '\uFEFF# 2026-11-17 记忆锚点\r\n\r\n- 原始内容，无末尾换行。';
+  await fs.writeFile(path, start);
+  const documents = (await readMaterialDocuments(memoryRoot, date)).map(({ path, kind, sha256 }) => ({ path, kind, sha256 }));
+  const base = { ...materials, documents };
+  const firstWindow = { memoryRoot, materials: asCodex(base, 'firstWindow'),
+    plan: { changes: [{ path: anchor, op: 'append', text: '\n- 窗口甲 补记。' }] } };
+  const secondWindow = { memoryRoot, materials: asCodex(base, 'secondWindow'),
+    plan: { changes: [{ path: anchor, op: 'append', text: '\n- 窗口乙 补记。' }] } };
+  await applyChanges(firstWindow);
+  const first = await fs.readFile(path, 'utf8');
+  assert.equal(first, start + '\r\n\r\n- 窗口甲 补记。\r\n');
+  await applyChanges(secondWindow);
+  assert.equal(await fs.readFile(path, 'utf8'), first + '\r\n- 窗口乙 补记。\r\n');
+
+  const edited = (await fs.readFile(path, 'utf8')).replace('原始内容', '人工改过内容');
+  await fs.writeFile(path, edited);
+  const third = { ...secondWindow, materials: asCodex(base, 'third') };
+  await assert.rejects(applyChanges(third), /Material version conflict in anchor-backups/);
+  assert.equal(await readArchiveCursor({ memoryRoot, ...third.materials.source }), null);
+  assert.equal(await fs.readFile(path, 'utf8'), edited);
+});
+
+test('resumes a saved passive review after the peer creates its anchor and the other document matches again', async t => {
+  const { memoryRoot, materials } = await fixture(t);
+  const scope = { memoryRoot, host: 'codex', sessionId: 'secondWindow' };
+  const snapshot = { through: 2, lastVisible: 1, missing: [] };
+  await registerPendingReview({ ...scope, date, after: -1, through: 2, snapshot });
+  const pending = await readPendingReview(scope);
+  const delivery = {
+    id: '10000000-1000-4000-8000-100000000002', turn: 'fixture-turn', contextSha256: 'b'.repeat(64),
+    through: 2, date, lastVisible: 1,
+    documents: materials.documents.map(({ path, kind, sha256 }) => ({ path, kind, sha256 })),
+  };
+  assert.equal(await claimReviewDelivery({ ...scope, pending, delivery }), true);
+  const request = { ...scope, batchId: delivery.id, confirmedDelivery: delivery,
+    plan: { changes: [{ path: anchor, op: 'append', text: '\n\n## 窗口乙\n\n- 保存待续的复核。' }] } };
+  const checklist = join(memoryRoot, 'memoryCheck-list.md');
+  const originalChecklist = await fs.readFile(checklist);
+  await fs.writeFile(checklist, '# 检查单的新版本\n', 'utf8');
+  const blocked = await submitReviewPlan(request);
+  assert.equal(blocked.state, 'write-pending');
+  assert.match(blocked.message, /Material version conflict in memoryCheck-list.md/);
+  assert.equal(await readArchiveCursor(scope), null);
+  assert.equal(ledger(memoryRoot).pending, 0);
+  await fs.writeFile(checklist, originalChecklist);
+
+  await applyChanges({
+    memoryRoot, materials: asCodex(materials, 'firstWindow'),
+    plan: { changes: [{ path: anchor, op: 'append', text: '# 2026-11-17（窗口甲）\n\n- 先写入的记录。' }] },
+  });
+  const recovered = await recoverMemoryWrites(memoryRoot, scope, { passiveReview: true });
+  assert.equal(recovered.state, 'completed');
+  assert.equal(recovered.receipt.through, 2);
+  assert.equal(await readArchiveCursor(scope), 2);
+  assert.equal(await readPendingReview(scope), undefined);
+  const merged = await fs.readFile(join(memoryRoot, anchor), 'utf8');
+  assert.match(merged, /先写入的记录。[\s\S]+保存待续的复核。/);
+  const replay = await submitReviewPlan(request);
+  assert.equal(replay.state, 'completed');
+  assert.equal(replay.receipt.replayed, true);
+  assert.equal(await fs.readFile(join(memoryRoot, anchor), 'utf8'), merged);
 });
 
 test('logs an exact removal already covered by an earlier replacement', async (t) => {

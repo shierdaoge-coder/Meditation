@@ -6,11 +6,19 @@ import { sha256 } from './memory-files.mjs';
 
 const textBlockTypes = new Set(['text', 'Text', 'input_text', 'output_text']);
 
-function visibleText(content) {
+function visibleText(content, metadata) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
+  const kinds = metadata?.content_item_kinds;
+  const items = metadata?.content_item_metadata;
+  const aligned = Array.isArray(kinds) && Array.isArray(items) &&
+    kinds.length === content.length && items.length === content.length;
   return content
-    .filter((part) => textBlockTypes.has(part?.type) && typeof part.text === 'string')
+    .filter((part, index) => {
+      if (!textBlockTypes.has(part?.type) || typeof part.text !== 'string') return false;
+      const provenance = aligned ? items[index]?.provenance : undefined;
+      return !(provenance?.type === 'harness' && provenance.hook === true && kinds[index] === 'hooks.additional_context');
+    })
     .map((part) => part.text)
     .join('\n');
 }
@@ -43,15 +51,16 @@ function codexEvent(row, line, sessionId) {
   if (type === 'task_started') entry.boundary = 'start';
   if (type === 'task_complete' || type === 'turn_aborted') entry.boundary = 'end';
   if (type === 'item_completed' && item?.type === 'UserMessage') {
-    entry.message = { role: 'user', text: visibleText(item.content) };
+    entry.message = { role: 'user', text: visibleText(item.content, item.internal_chat_message_metadata_passthrough) };
   }
   if (type === 'item_completed' && item?.type === 'AgentMessage') {
     if (item.phase == null || item.phase === 'commentary' || item.phase === 'final_answer') {
-      entry.message = { role: 'assistant', text: visibleText(item.content) };
+      entry.message = { role: 'assistant', text: visibleText(item.content, item.internal_chat_message_metadata_passthrough) };
     }
   }
   if (type === 'user_message' || type === 'agent_message') {
-    entry.message = { role: type === 'user_message' ? 'user' : 'assistant', text: visibleText(message) };
+    entry.message = { role: type === 'user_message' ? 'user' : 'assistant',
+      text: visibleText(message, row.payload.internal_chat_message_metadata_passthrough) };
     entry.legacy = true;
   }
   return entry;
@@ -76,15 +85,15 @@ function maintenanceDigests(host, turns) {
   return digests;
 }
 
-function collectCompletedTurn(turn, after) {
+function collectTurnMessages(turn, after, interrupted = false) {
   if (turn.promptSha256 && !turn.maintenance && turn.messages.length) {
     throw new Error(`Codex maintenance prompt does not match archived turn ${turn.id}`);
   }
-  const visible = turn.maintenance ? turn.messages.filter(({ role }) => role === 'user') : turn.messages;
+  const visible = turn.maintenance || interrupted ? turn.messages.filter(({ role }) => role === 'user') : turn.messages;
   const canonical = new Set(visible.filter(({ legacy }) => !legacy).map(messageKey));
   return visible
     .filter((message) => message.at > after && (!message.legacy || !canonical.has(messageKey(message))))
-    .map(({ legacy, ...message }) => message);
+    .map(({ legacy, ...message }) => interrupted ? { ...message, interrupted: true } : message);
 }
 
 function checkHeader(header, host, sessionId) {
@@ -200,6 +209,7 @@ export async function readDialogue({ host, sessionId, archive, after, maintenanc
   const turns = [];
   let headerSeen = false;
   let currentTurn;
+  let interruptedMessages = [];
   let incompleteTail = false;
   let previousAt = -1;
   let completeThrough = -1;
@@ -243,7 +253,14 @@ export async function readDialogue({ host, sessionId, archive, after, maintenanc
     previousAt = entry.at;
 
     if (entry.boundary === 'start') {
-      if (currentTurn || entry.turn == null) throw new Error(`Invalid turn start at ${host} position ${entry.at}`);
+      const validTurn = host === 'codex' ? typeof entry.turn === 'string' && entry.turn.trim() !== '' : entry.turn != null;
+      if (!validTurn || (currentTurn && (host !== 'codex' || currentTurn.id === entry.turn))) {
+        throw new Error(`Invalid turn start at ${host} position ${entry.at}`);
+      }
+      if (currentTurn) {
+        // Hold interrupted text until a real ending can anchor the cursor.
+        interruptedMessages.push(...collectTurnMessages(currentTurn, after, true));
+      }
       currentTurn = { id: entry.turn, messages: [], promptSha256: digests.get(entry.turn) };
     }
     if (entry.maintenance && currentTurn) currentTurn.maintenance = true;
@@ -263,8 +280,9 @@ export async function readDialogue({ host, sessionId, archive, after, maintenanc
       if (!currentTurn || entry.turn !== currentTurn.id) {
         throw new Error(`Invalid turn end at ${host} position ${entry.at}`);
       }
-      const messages = collectCompletedTurn(currentTurn, after);
+      const messages = interruptedMessages.concat(collectTurnMessages(currentTurn, after));
       if (messages.length) turns.push({ through: entry.at, messages });
+      interruptedMessages = [];
       currentTurn = undefined;
     }
     if (!currentTurn) completeThrough = entry.at;

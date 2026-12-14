@@ -3,9 +3,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 
 const shellQuote = text => "'" + text.replaceAll("'", "'\\''") + "'";
-export function windowsHookCommand(launcher) {
-  // A quoted path alone evaluates to text in PowerShell.
-  return "& '" + launcher.replaceAll("'", "''") + "'";
+export function windowsHookCommand(...paths) {
+  // PowerShell passes the original Unicode paths straight to Node.
+  return '& ' + paths.map(path => "'" + path.replaceAll("'", "''") + "'").join(' ');
 }
 
 export async function buildCodexImportantPromptEntry({ directory, nodePath, settingsFile,
@@ -29,14 +29,15 @@ export async function buildCodexImportantPromptEntry({ directory, nodePath, sett
   await fs.mkdir(join(directory, '.agents', 'plugins'), { recursive: true });
   const json = value => JSON.stringify(value, null, 2) + '\n';
   const manifest = { name: 'meditation-important-prompt', version: '0.1.0',
-    description: 'Read-only important-prompt refresh on the next bound natural user turn',
+    description: 'Important-prompt refresh and passive memory review for a bound Codex session',
     extensions: { 'com.openai': { hooks: './hooks/hooks.json' } } };
   const cmd = join(hooks, 'run-hook.cmd');
   const sh = join(hooks, 'run-hook.sh');
   await fs.writeFile(cmd, `@echo off\r\n@"${nodePath}" "${script}" "${settingsFile}"\r\n`, { flag: 'wx' });
   await fs.writeFile(sh, '#!/bin/sh\nexec ' + [nodePath, script, settingsFile].map(shellQuote).join(' ') + '\n', { flag: 'wx', mode: 0o700 });
-  const invocation = { hooks: [{ type: 'command', command: 'sh ' + shellQuote(sh), commandWindows: windowsHookCommand(cmd), timeout: 5, additionalContextLimit: 0 }] };
-  await fs.writeFile(join(hooks, 'hooks.json'), json({ hooks: { UserPromptSubmit: [invocation], Stop: [invocation] } }), { flag: 'wx' });
+  const command = { type: 'command', command: 'sh ' + shellQuote(sh), commandWindows: windowsHookCommand(cmd), timeout: 5 };
+  const submit = { hooks: [{ ...command, additionalContextLimit: 0 }] };
+  await fs.writeFile(join(hooks, 'hooks.json'), json({ hooks: { UserPromptSubmit: [submit], Stop: [{ hooks: [command] }] } }), { flag: 'wx' });
   await fs.writeFile(join(plugin, 'plugin.json'), json(manifest), { flag: 'wx' });
   await fs.writeFile(join(plugin, '.codex-plugin', 'plugin.json'), json(manifest), { flag: 'wx' });
   const marketplace = join(directory, '.agents', 'plugins', 'marketplace.json');

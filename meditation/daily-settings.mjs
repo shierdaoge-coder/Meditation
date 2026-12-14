@@ -57,9 +57,13 @@ export async function loadDailySettings(file, { host }) {
     throw new Error('Invalid initial memory cursor');
   }
   if (host === 'codex' && (meditationEnabled || recoveryEnabled)) {
-    const { executable, model, effort } = settings.codex ?? {};
-    if (!isAbsolute(executable ?? '') ||
-        (meditationEnabled && (typeof model !== 'string' || !model || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)))) {
+    const { executable, model, effort, reviewMode = 'worker' } = settings.codex ?? {};
+    if (meditationEnabled && !['worker', 'next-turn'].includes(reviewMode)) {
+      throw new Error('Invalid Codex meditation review mode');
+    }
+    const workerEnabled = meditationEnabled && reviewMode === 'worker';
+    if (((workerEnabled || recoveryEnabled) && !isAbsolute(executable ?? '')) ||
+        (workerEnabled && (typeof model !== 'string' || !model || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)))) {
       throw new Error('Invalid Codex executable or memory worker settings');
     }
   }

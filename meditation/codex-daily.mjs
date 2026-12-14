@@ -2,20 +2,21 @@ import { statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readDailyAttempt } from './apply-changes.mjs';
+import { readDailyAttempt, readPendingReview, recoverMemoryWrites, registerPendingReview } from './apply-changes.mjs';
 import { runAutomaticMeditation, wakeDecision } from './automatic-meditation.mjs';
 import { startCodexAppServer } from './codex-app-server.mjs';
 import { isolatedCodexOptions, nativeTurnId, plainCodexItems, planSchema, readCodexSnapshot, requireCodexWorkerConfiguration } from './codex-target.mjs';
 import { backupMemory, loadDailySettings, missing, project, readJson, sourceAtCursor, today } from './daily-settings.mjs';
+import { recoverRecordedCodexReview } from './important-prompt-codex.mjs';
 import { prepareMaterials } from './prepare-materials.mjs';
+import { readDialogue } from './read-dialogue.mjs';
 import { ImportantPromptStore } from './important-prompt.mjs';
 import { networkRecoveryEnabled } from './network-recovery.mjs';
 import { checkCodexRecoveryHost, runCodexNetworkRecovery } from './codex-network-recovery.mjs';
 import { requireCodexExecutable } from './codex-executable.mjs';
 
-function fileVersion(file) {
-  const state = statSync(file, { bigint: true });
-  return [state.ino, state.size, state.mtimeNs, state.ctimeNs].join(':');
+function fileVersion(state) {
+  return [state.dev, state.ino, state.size, state.mtimeNs, state.ctimeNs].join(':');
 }
 
 function failedTurnReason(error) {
@@ -90,17 +91,69 @@ async function workerOptions(config, directory) {
 }
 
 async function observeCodexSource(source) {
-  const version = fileVersion(source.archive);
+  const stateOnDisk = () => statSync(source.archive, { bigint: true });
+  const original = stateOnDisk();
+  const version = fileVersion(original);
+  const changed = () => version !== fileVersion(stateOnDisk());
   let snapshot;
   try { snapshot = await readCodexSnapshot(source); }
   catch (error) {
-    if (version !== fileVersion(source.archive)) return;
+    if (changed()) return;
     throw error;
   }
   return () => ({
-    status: snapshot.inTurn || !Number.isFinite(snapshot.idleSince) || version !== fileVersion(source.archive) ? 'busy' : 'idle',
+    status: snapshot.inTurn || !Number.isFinite(snapshot.idleSince) || changed() ? 'busy' : 'idle',
     idleSince: snapshot.idleSince, usage: snapshot.usage,
+    model: snapshot.model, compactedAt: snapshot.compactedAt,
+    archiveIdentity: [original.dev, original.ino].join(':'), archiveSize: Number(original.size),
   });
+}
+
+function snapshotReviewRange(turns, after, last, state, budget) {
+  let through = after;
+  let lastVisible = after;
+  let bytes = 2;
+  const missing = [];
+  for (const turn of turns) {
+    if (turn.through > last.through) break;
+    const supplemental = turn.messages.filter(({ at, interrupted }) => interrupted === true || at <= state.compactedAt);
+    const added = supplemental.length ? Buffer.byteLength(JSON.stringify(supplemental)) - 2 + Number(missing.length > 0) : 0;
+    if (added && bytes + added > budget) break;
+    bytes += added;
+    missing.push(...supplemental);
+    through = turn.through;
+    lastVisible = turn.messages.at(-1).at;
+  }
+  return {
+    through, lastVisible, missing, model: state.model, usage: state.usage,
+    archiveIdentity: state.archiveIdentity, archiveSize: state.archiveSize,
+  };
+}
+
+async function pollForReview({ source, memoryRoot, date, policy, readState, checkOnly }) {
+  const observed = readState();
+  const readiness = wakeDecision(observed, Date.now(), policy);
+  // The next natural turn can have more room after compaction.
+  if (!checkOnly && readiness.state !== 'ready' && readiness.state !== 'insufficient-context') {
+    if (readiness.state !== 'idle-countdown') return readiness;
+    const pending = await readPendingReview({ ...source, memoryRoot });
+    if (pending?.after !== source.after) return readiness;
+  }
+  let archive;
+  try { archive = await readDialogue(source); }
+  catch (error) {
+    if (readState().status === 'busy') return { state: 'busy' };
+    throw error;
+  }
+  if (readState().status === 'busy') return { state: 'busy' };
+  const last = archive.turns.findLast(({ messages }) => messages.some(({ role }) => role === 'user'));
+  if (checkOnly) return { state: 'checked', date, cursor: source.after, through: last?.through, readiness };
+  if (!last) return { state: 'no-increment', through: archive.completeThrough };
+  const memoryFile = await fs.stat(join(memoryRoot, 'importantMemory.md')).catch(missing);
+  if (readState().status === 'busy') return { state: 'busy' };
+  const budget = policy.maxMaterialBytes - (memoryFile?.size ?? 0) - policy.reserveTokens;
+  const snapshot = snapshotReviewRange(archive.turns, source.after, last, observed, budget);
+  return registerPendingReview({ ...source, memoryRoot, date, through: last.through, snapshot });
 }
 
 async function codexMeditationTick(config, file, { checkOnly }) {
@@ -108,9 +161,10 @@ async function codexMeditationTick(config, file, { checkOnly }) {
   const bound = config.bindings?.codex;
   const date = today(config.timeZone);
   const memoryEnabled = config.meditationEnabled !== false && config.enabled === true && config.codex?.enabled === true;
+  const passiveReview = config.codex?.reviewMode === 'next-turn';
   const refreshEnabled = config.importantPrompt?.enabled === true;
   if (!memoryEnabled && !refreshEnabled) return { state: 'disabled' };
-  if (memoryEnabled && checkOnly) await requireCodexExecutable(config.codex.executable);
+  if (memoryEnabled && !passiveReview && checkOnly) await requireCodexExecutable(config.codex.executable);
   const prior = memoryEnabled && await readDailyAttempt({ memoryRoot, ...bound, date });
   if (prior && !checkOnly && !refreshEnabled) return { state: 'daily-limit', attemptStatus: prior.status };
 
@@ -134,6 +188,14 @@ async function codexMeditationTick(config, file, { checkOnly }) {
   const sameSource = promptState && promptBound.sessionId === source.sessionId && promptBound.archive === source.archive;
   const receiveState = sameSource ? promptState : await observeCodexSource(source);
   if (!receiveState) return { state: 'busy' };
+  if (passiveReview) {
+    if (!checkOnly && receiveState().status === 'idle') {
+      const recovery = await recoverMemoryWrites(memoryRoot, source, { passiveReview: true }) ??
+        await recoverRecordedCodexReview(source, memoryRoot);
+      if (recovery) return recovery;
+    }
+    return pollForReview({ source, memoryRoot, date, policy: config.policy, readState: receiveState, checkOnly });
+  }
   if (checkOnly) {
     const materials = await prepareMaterials({ source, memoryRoot, date, maxBytes: config.policy.maxMaterialBytes });
     return { state: 'checked', date, cursor: source.after, messages: materials.messages.length, range: materials.range,
@@ -146,7 +208,9 @@ async function codexMeditationTick(config, file, { checkOnly }) {
       let options;
       try {
         const current = await readJson(file).catch(missing);
-        if (current?.enabled !== true || current.codex?.enabled !== true) return { state: 'not-dispatched' };
+        if (current?.enabled !== true || current.codex?.enabled !== true || current.codex.reviewMode === 'next-turn') {
+          return { state: 'not-dispatched' };
+        }
         options = await workerOptions(config, directory);
         const backup = await fs.mkdtemp(join(directory, 'codex-' + date + '-'));
         await backupMemory(memoryRoot, backup, date);
@@ -187,7 +251,7 @@ if (import.meta.main) {
     let result;
     const memoryEnabled = config?.meditationEnabled === true && config.codex?.enabled === true;
     if (!memoryEnabled && !config?.importantPrompt?.enabled && !networkRecoveryEnabled(config, 'codex')) result = { state: 'disabled' };
-    else if (!memoryEnabled && mode === '--check-worker') result = { state: 'memory-worker-disabled' };
+    else if ((!memoryEnabled || config.codex?.reviewMode === 'next-turn') && mode === '--check-worker') result = { state: 'memory-worker-disabled' };
     else if (mode === '--check-worker') {
       const options = await workerOptions(config, dirname(file));
       const probe = await generateInCodexWorker(options);
